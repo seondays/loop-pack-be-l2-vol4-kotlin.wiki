@@ -54,58 +54,81 @@ subgraph After["대기열 적용 후"]
 
 ## 4. System Architecture
 
-최종적으로 대기열 시스템은 크게 `입장 순서 관리`와 `주문 API 호출 권한 관리`라는 두 역할을 분리하여 아래와 같은 흐름으로 구현했다. 
+최종적으로 대기열 시스템은 크게 `입장 순서 관리`와 `주문 API 호출 권한 관리`라는 두가지 측면으로 구성된다.
 
 대기열은 사용자의 순서 관리를 담당하고, 주문 API를 호출할 수 있는 권한은 입장 토큰으로 표현했다. 스케줄러가 일정 주기마다 대기열에서 꺼낸 입장 대상 사용자에게 입장 토큰을 발급하고, 사용자는 순번을 조회하다 토큰을 받으면 주문 API를 호출한다.
+
+우선 사용자의 대기열 진입 및 입장 상태 조회는 다음과 같은 흐름으로 구성된다.
 
 ```mermaid
 sequenceDiagram
     autonumber
     actor User as 사용자
     participant QueueAPI as 대기열 API
-    participant Waiting as Redis Waiting ZSET
-    participant Scheduler as 입장 스케줄러
-    participant Token as Redis Entry Token
-    participant OrderAPI as 주문 API
+    participant Waiting as Redis 대기열 ZSET
+    participant Token as Redis 입장 토큰
 
-    User->>QueueAPI: 대기열 진입
+    User->>QueueAPI: 대기열 진입 요청
     QueueAPI->>Waiting: ZADD userId, 진입 시각
     QueueAPI->>Waiting: ZRANK / ZCARD
-    Waiting-->>QueueAPI: 순위, 전체 인원
-    QueueAPI-->>User: WAITING, 순번, 전체 인원
+    Waiting-->>QueueAPI: 순위
+    QueueAPI-->>User: WAITING + 순위
 
-    loop 일정 주기마다
-        Scheduler->>Waiting: ZPOPMIN N
-        Waiting-->>Scheduler: 선순위 사용자 N명
-        Scheduler->>Token: 사용자별 UUID 토큰 저장 및 TTL 설정
-    end
+    loop WAITING인 동안 일정 간격으로 폴링
+        User->>QueueAPI: 대기 상태 조회
+        QueueAPI->>Token: 사용자 입장 토큰 조회
+        Token-->>QueueAPI: 토큰 또는 null
 
-    User->>QueueAPI: 대기 상태 조회 폴링
-    QueueAPI->>Token: 사용자 입장 토큰 조회
-    Token-->>QueueAPI: 토큰 또는 없음
+        alt 토큰 있음
+            QueueAPI-->>User: READY + 입장 토큰
+            User->>User: 폴링 종료, 주문 진행
+        else 토큰 없음
+            QueueAPI->>Waiting: ZRANK userId
+            Waiting-->>QueueAPI: 순위 또는 null
 
-    alt 토큰 존재
-        QueueAPI-->>User: READY, 입장 토큰
-    else 토큰 없음
-        QueueAPI->>Waiting: 현재 순번 조회
-        Waiting-->>QueueAPI: 순번 또는 없음
-
-        alt 대기열에 존재
-            QueueAPI-->>User: WAITING, 현재 순번
-        else 대기열에도 없음
-            QueueAPI-->>User: 404 Not Found
+            alt 대기열에 있음
+                QueueAPI-->>User: WAITING + 현재 순번
+            else 대기열에도 없음
+                QueueAPI-->>User: 404 Not Found
+                User->>User: 폴링 종료
+            end
         end
     end
+```
 
-    User->>OrderAPI: 주문 요청 및 입장 토큰 전달
-    OrderAPI->>Token: 저장된 토큰과 비교
+입장 스케줄러는 사용자의 폴링과 별개로 주기적인 입장 처리를 진행하며, 해당 과정에서 주문할 준비가 된 유저만 주문 프로세스를 진행할 수 있다.
 
-    alt 토큰 일치
-        OrderAPI->>OrderAPI: 주문 접수
-        OrderAPI->>Token: 토큰 삭제
-        OrderAPI-->>User: 주문 성공
-    else 토큰 없음, 불일치 또는 만료
-        OrderAPI-->>User: 403 Forbidden
+```mermaid
+sequenceDiagram
+    autonumber
+    actor User as 사용자
+    participant Scheduler as 입장 스케줄러
+    participant Waiting as Redis 대기열 ZSET
+    participant Token as Redis 입장 토큰
+    participant OrderAPI as 주문 API
+
+    par 스케줄러는 폴링과 독립적으로 실행
+        loop 설정된 주기마다
+            Scheduler->>Waiting: ZPOPMIN N
+            Waiting-->>Scheduler: 선순위 N명 제거 및 반환
+            loop 선택된 사용자마다
+                Scheduler->>Token: UUID 입장 토큰 저장 + TTL 설정
+            end
+        end
+    and 사용자는 폴링에서 READY와 토큰을 받은 후 주문
+        User->>OrderAPI: 주문 요청 + 입장 토큰
+        OrderAPI->>Token: 사용자 입장 토큰 조회
+        Token-->>OrderAPI: 토큰 조회 결과
+
+        alt 유효한 토큰과 요청 토큰이 일치
+            OrderAPI->>OrderAPI: 주문 처리
+            opt 주문 처리 성공
+                OrderAPI->>Token: 입장 토큰 삭제
+                OrderAPI-->>User: 주문 성공
+            end
+        else 토큰 없음, 불일치 또는 만료
+            OrderAPI-->>User: 403 Forbidden
+        end
     end
 ```
 
